@@ -1,10 +1,7 @@
-from django.shortcuts import render
-
 from rest_framework import generics
 from rest_framework.views import APIView
 from rest_framework.response import Response
-from accounts.permissions import require_role, enforce_payment_access
-from payments.models import Payment, PaymentSchedule
+from accounts.permissions import require_role
 from payments.services import record_payment, get_all_payments_for_user, get_all_schedules_for_user
 from payments.serializers import PaymentSerializer, PaymentScheduleSerializer
 

@@ -21,17 +21,24 @@ load_dotenv(BASE_DIR / '.env')
 SMS_API_KEY = os.getenv('SMS_API_KEY')
 SMS_SENDER_NAME = os.getenv('SMS_SENDER_NAME', 'LoanMoto')
 SMS_PROVIDER_URL = os.getenv('SMS_PROVIDER_URL', 'https://semaphore.co/api/v4/messages')
+SMS_PROVIDER_MODE = os.getenv('SMS_PROVIDER_MODE', 'semaphore')
+SMS_BASIC_USERNAME = os.getenv('SMS_BASIC_USERNAME')
+SMS_BASIC_PASSWORD = os.getenv('SMS_BASIC_PASSWORD')
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-s3wn@k1nvs17!-b$6jh)&^kh%a*7r@6=v0fvbvcoaj%bcg)xns'
+SECRET_KEY = os.getenv('SECRET_KEY', 'django-insecure-local-dev-key')
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = os.getenv('DEBUG', 'True').lower() in {'1', 'true', 'yes'}
 
-ALLOWED_HOSTS = []
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.getenv('ALLOWED_HOSTS', '').split(',')
+    if host.strip()
+]
 
 
 # Application definition
@@ -152,6 +159,10 @@ REST_FRAMEWORK = {
 }
 
 CORS_ALLOWED_ORIGINS = [
-    'http://localhost:3000',
-    'http://localhost:3002',
+    origin.strip()
+    for origin in os.getenv(
+        'CORS_ALLOWED_ORIGINS',
+        'http://localhost:3000,http://localhost:3002',
+    ).split(',')
+    if origin.strip()
 ]

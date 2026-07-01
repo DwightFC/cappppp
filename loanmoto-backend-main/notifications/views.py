@@ -6,7 +6,7 @@ from django.shortcuts import get_object_or_404
 from django.db.models import Case, When, Value, IntegerField
 
 from notifications.models import Notification
-from .sms import send_sms
+from .sms import send_sms_many
 
 
 class NotificationListView(APIView):
@@ -64,14 +64,17 @@ class TestSmsView(APIView):
 
     def post(self, request):
         user = request.user
-        number = request.data.get('number') or user.phone_number
+        numbers = request.data.get('numbers') or request.data.get('phoneNumbers')
+        if not numbers:
+            number = request.data.get('number') or user.phone_number
+            numbers = [number] if number else []
         message = request.data.get('message') or f"Test SMS from LoanMoto for {user.username}."
 
-        if not number:
+        if not numbers:
             return Response({"detail": "No phone number provided and user profile has no phone number."}, status=400)
 
-        success = send_sms(number, message)
+        success = send_sms_many(numbers, message)
         if success:
-            return Response({"detail": "Test SMS sent.", "number": number})
+            return Response({"detail": "Test SMS sent.", "numbers": numbers})
 
         return Response({"detail": "Test SMS failed to send."}, status=500)

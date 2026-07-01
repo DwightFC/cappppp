@@ -1,5 +1,6 @@
 from django.db import transaction
 from decimal import Decimal
+from django.db.models import Sum
 from .models import Loan, LoanApplication
 from payments.models import PaymentSchedule
 from django.utils import timezone
@@ -11,13 +12,121 @@ from accounts.services import update_credit_score
 from notifications.services import create_notification
 from notifications.models import Notification
 
+MAX_ACTIVE_LOAN_PRINCIPAL = Decimal("20000.00")
+MAX_ACTIVE_LOAN_COUNT = 2
+HIGH_RISK_SCORE_THRESHOLD = 400
+
+
+def member_has_unpaid_loans(member):
+    return Loan.objects.filter(
+        application__member=member,
+        remaining_balance__gt=0,
+    ).exists()
+
+
+def member_is_high_risk(member):
+    score = update_credit_score(member)
+    member.refresh_from_db(fields=["credit_score", "credit_rating"])
+    rating = str(member.credit_rating or "").strip().lower()
+    return score < HIGH_RISK_SCORE_THRESHOLD or rating in {"high risk", "high", "poor"}
+
+
+def validate_high_risk_loan_restriction(member):
+    if member_is_high_risk(member) and member_has_unpaid_loans(member):
+        raise ValueError(
+            "High-risk members with unpaid loans cannot apply for a new loan. "
+            "Please pay off all outstanding loans before applying again."
+        )
+
+
+def get_active_loan_principal_total(member):
+    total = Loan.objects.filter(
+        application__member=member,
+        status=Loan.Status.ACTIVE,
+    ).aggregate(total=Sum("principal"))["total"]
+
+    return total or Decimal("0.00")
+
+
+def get_active_loan_count(member):
+    return Loan.objects.filter(
+        application__member=member,
+        status=Loan.Status.ACTIVE,
+    ).count()
+
+
+def get_pending_loan_application_count(member, exclude_application_id=None):
+    queryset = LoanApplication.objects.filter(
+        member=member,
+        status=LoanApplication.Status.PENDING,
+    )
+    if exclude_application_id is not None:
+        queryset = queryset.exclude(id=exclude_application_id)
+    return queryset.count()
+
+
+def get_open_loan_count(member, exclude_application_id=None):
+    return get_active_loan_count(member) + get_pending_loan_application_count(
+        member,
+        exclude_application_id=exclude_application_id,
+    )
+
+
+def validate_active_loan_principal_limit(member, requested_amount, exclude_application_id=None):
+    validate_high_risk_loan_restriction(member)
+
+    open_loan_count = get_open_loan_count(member, exclude_application_id=exclude_application_id)
+    if open_loan_count >= MAX_ACTIVE_LOAN_COUNT:
+        raise ValueError(
+            "Open loan count limit exceeded. "
+            f"Members can have at most {MAX_ACTIVE_LOAN_COUNT} pending and active loans combined."
+        )
+
+    requested_amount = Decimal(str(requested_amount))
+    active_total = get_active_loan_principal_total(member)
+    projected_total = active_total + requested_amount
+
+    if projected_total > MAX_ACTIVE_LOAN_PRINCIPAL:
+        remaining_capacity = max(Decimal("0.00"), MAX_ACTIVE_LOAN_PRINCIPAL - active_total)
+        raise ValueError(
+            "Active loan principal limit exceeded. "
+            f"Members can have at most {MAX_ACTIVE_LOAN_PRINCIPAL:,.2f} in active loans. "
+            f"Remaining available amount: {remaining_capacity:,.2f}."
+        )
+
+
+def calculate_payment_schedule_amounts(principal, interest_rate, duration_months, interest_type):
+    principal = Decimal(str(principal))
+    monthly_rate = Decimal(str(interest_rate)) / Decimal("100")
+    duration_months = max(1, int(duration_months))
+
+    if interest_type == "diminishing":
+        monthly_principal = principal / Decimal(duration_months)
+        remaining_principal = principal
+        amounts = []
+        for _month in range(duration_months):
+            interest = remaining_principal * monthly_rate
+            amounts.append(monthly_principal + interest)
+            remaining_principal -= monthly_principal
+        return amounts
+
+    interest = principal * monthly_rate * Decimal(duration_months)
+    total_payable = principal + interest
+    return [total_payable / Decimal(duration_months) for _month in range(duration_months)]
+
 
 def generate_payment_schedule(loan, duration_months):
-    for month in range(duration_months):
+    schedule_amounts = calculate_payment_schedule_amounts(
+        loan.principal,
+        loan.interest_rate,
+        duration_months,
+        loan.application.interest_type,
+    )
+    for month, amount_due in enumerate(schedule_amounts):
         PaymentSchedule.objects.create(
             loan=loan,
             due_date=timezone.now().date() + timedelta(days=30 * (month + 1)),
-            amount_due=loan.monthly_due
+            amount_due=amount_due
         )
 
 def mark_loan_defaulted(system_user):
@@ -92,6 +201,12 @@ def approve_loan(application_id, interest_rate, duration_months, user):
         if application.status != LoanApplication.Status.PENDING:
             raise ValueError("Loan already processed.")
 
+        validate_active_loan_principal_limit(
+            application.member,
+            application.amount_requested,
+            exclude_application_id=application.id,
+        )
+
         # Capture old data for audit
         old_data = {
             "status": application.status,
@@ -100,8 +215,13 @@ def approve_loan(application_id, interest_rate, duration_months, user):
 
         # Calculate loan
         principal = application.amount_requested
-        interest = (principal * interest_rate) / Decimal("100")
-        total_payable = principal + interest
+        schedule_amounts = calculate_payment_schedule_amounts(
+            principal,
+            interest_rate,
+            duration_months,
+            application.interest_type,
+        )
+        total_payable = sum(schedule_amounts, Decimal("0.00"))
         monthly_due = total_payable / duration_months
 
         # Create loan
@@ -115,11 +235,11 @@ def approve_loan(application_id, interest_rate, duration_months, user):
         )
 
         # Generate schedule
-        for month in range(duration_months):
+        for month, amount_due in enumerate(schedule_amounts):
             PaymentSchedule.objects.create(
                 loan=loan,
                 due_date=timezone.now().date() + timedelta(days=30 * (month + 1)),
-                amount_due=loan.monthly_due
+                amount_due=amount_due
             )
 
         # Update application

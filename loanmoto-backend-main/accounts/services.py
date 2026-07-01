@@ -19,14 +19,14 @@ def update_credit_score(user):
     ).count()
     score -= late_payments * 10
 
-    overdue_schedules = PaymentSchedule.objects.filter(
+    overdue_loan_count = PaymentSchedule.objects.filter(
         loan__in=loans,
         status=PaymentSchedule.Status.OVERDUE
-    ).count()
-    score -= overdue_schedules * 20
+    ).values("loan_id").distinct().count()
+    score -= overdue_loan_count * 60
 
     defaulted_loans = loans.filter(status=Loan.Status.DEFAULTED).count()
-    score -= defaulted_loans * 40
+    score -= defaulted_loans * 120
 
     membership_days = (timezone.now() - user.created_at).days
     if membership_days >= 365:
@@ -38,10 +38,10 @@ def update_credit_score(user):
         rating = "Excellent"
     elif score >= 650:
         rating = "Good"
-    elif score >= 550:
+    elif score >= 400:
         rating = "Fair"
     else:
-        rating = "Poor"
+        rating = "High Risk"
 
     user.credit_score = score
     user.credit_rating = rating

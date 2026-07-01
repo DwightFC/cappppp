@@ -1,16 +1,18 @@
 from decimal import Decimal
 from django.db import transaction
-from django.shortcuts import render
 
-from rest_framework import generics, status, serializers
+from rest_framework import generics, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.authentication import BasicAuthentication
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from accounts.permissions import require_role, enforce_loan_access
-from loans.models import LoanApplication, Loan
+from loans.models import LoanApplication, Loan, LoanApplicationDocument
 from loans.services import approve_loan, get_all_loans_for_user, reject_loan
 from loans.serializers import LoanApplicationSerializer, LoanSerializer
+from payments.models import Payment
+from payments.services import reconcile_payment_schedules, normalize_payment_amount, validate_exact_installment_payment
 from accounts.services import update_credit_score
 from audit.services import log_action
 
@@ -30,13 +32,21 @@ class LoanApplicationCreateView(generics.CreateAPIView):
     serializer_class = LoanApplicationSerializer
     permission_classes = [IsAuthenticated]
     authentication_classes = [BasicAuthentication]
+    parser_classes = [JSONParser, FormParser, MultiPartParser]
 
     def perform_create(self, serializer):
         application = serializer.save(member=self.request.user)
+        for document in self.request.FILES.getlist('supporting_documents'):
+            LoanApplicationDocument.objects.create(
+                application=application,
+                file=document,
+                name=document.name,
+            )
         log_action(self.request.user, 'Loan Application Submitted', application, None, {
             'amount_requested': str(application.amount_requested),
             'purpose': application.purpose,
             'status': application.status,
+            'supporting_documents': application.documents.count(),
         })
 
 class LoanListView(generics.ListAPIView):
@@ -63,7 +73,10 @@ class ApproveLoanView(APIView):
     def post(self, request, application_id):
         user = request.user
         require_role(user, [user.Role.GM])
-        loan = approve_loan(application_id, interest_rate=1, duration_months=12, user=user)
+        try:
+            loan = approve_loan(application_id, interest_rate=1, duration_months=12, user=user)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         return Response({"loan_id": loan.id, "status": "approved"})
 
 class RejectLoanView(APIView):
@@ -97,7 +110,15 @@ class UpdateApplicationPaymentView(APIView):
                 previous_status = loan.status if loan else None
                 previous_remaining_balance = loan.remaining_balance if loan else None
 
-                application.amount_paid = float(amount_paid)
+                paid_amount = max(Decimal('0.00'), normalize_payment_amount(amount_paid))
+                previous_paid_amount = max(Decimal('0.00'), normalize_payment_amount(previous_amount_paid or 0))
+                if loan:
+                    paid_amount = min(paid_amount, Decimal(str(loan.total_payable)))
+                    payment_delta = paid_amount - previous_paid_amount
+                    if payment_delta <= 0:
+                        return Response({"detail": "Payment must add the next unpaid installment amount."}, status=status.HTTP_400_BAD_REQUEST)
+                    validate_exact_installment_payment(loan, payment_delta)
+                application.amount_paid = paid_amount
                 application.save(update_fields=['amount_paid'])
 
                 old_data = {
@@ -107,7 +128,6 @@ class UpdateApplicationPaymentView(APIView):
                 }
 
                 if loan:
-                    paid_amount = Decimal(str(amount_paid))
                     remaining_balance = max(Decimal('0.00'), Decimal(str(loan.total_payable)) - paid_amount)
                     loan.remaining_balance = remaining_balance
 
@@ -115,6 +135,12 @@ class UpdateApplicationPaymentView(APIView):
                         loan.status = Loan.Status.COMPLETED
 
                     loan.save(update_fields=['remaining_balance', 'status'])
+                    reconcile_payment_schedules(loan, paid_amount)
+                    Payment.objects.create(
+                        loan=loan,
+                        amount_paid=payment_delta,
+                        recorded_by=user,
+                    )
                     update_credit_score(application.member)
 
                 log_action(user, 'Payment Updated', application, old_data, {

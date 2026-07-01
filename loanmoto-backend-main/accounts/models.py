@@ -30,6 +30,8 @@ class User(AbstractUser):
     )
 
     phone_number = models.CharField(max_length=15, blank=True, null=True)
+    terms_accepted_at = models.DateTimeField(blank=True, null=True)
+    terms_version = models.CharField(max_length=20, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

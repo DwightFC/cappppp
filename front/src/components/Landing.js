@@ -169,13 +169,6 @@ const Landing = () => {
               >
                 Login
               </Button>
-              <Button 
-                variant="light" 
-                onClick={() => handleNavigation('/register')}
-                className="nav-btn register-nav-btn"
-              >
-                Sign Up
-              </Button>
             </div>
           </Navbar.Collapse>
         </Container>
@@ -216,10 +209,10 @@ const Landing = () => {
                       <Button 
                         variant="light" 
                         size="lg" 
-                        onClick={() => handleNavigation('/register')}
+                        onClick={() => handleNavigation('/login')}
                         className="landing-cta-btn"
                       >
-                        Get Started with LoanMoto
+                        Login to LoanMoto
                       </Button>
                     </div>
                   </div>

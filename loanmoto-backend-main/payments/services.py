@@ -3,17 +3,63 @@ from loans.models import Loan
 from .models import Payment, PaymentSchedule
 from django.utils import timezone
 from audit.services import log_action
-from payments.models import PaymentSchedule
 from accounts.services import update_credit_score
 
 from accounts.permissions import require_role, enforce_loan_access
 from accounts.models import User
-from django.core.exceptions import PermissionDenied
 from decimal import Decimal
+from datetime import timedelta
 
 
 from notifications.services import create_notification
 from notifications.models import Notification
+
+PAYMENT_CURRENCY_QUANT = Decimal("0.01")
+
+def normalize_payment_amount(amount):
+    return Decimal(str(amount)).quantize(PAYMENT_CURRENCY_QUANT)
+
+def get_next_unpaid_schedule(loan):
+    return PaymentSchedule.objects.select_for_update().filter(
+        loan=loan,
+        status__in=[PaymentSchedule.Status.OVERDUE, PaymentSchedule.Status.PENDING],
+        amount_due__gt=0,
+    ).order_by("due_date", "id").first()
+
+def validate_exact_installment_payment(loan, amount):
+    payment_amount = normalize_payment_amount(amount)
+    next_schedule = get_next_unpaid_schedule(loan)
+    if not next_schedule:
+        raise ValueError("This loan has no unpaid installment schedule.")
+
+    expected_amount = normalize_payment_amount(next_schedule.amount_due)
+    if payment_amount != expected_amount:
+        raise ValueError(
+            f"Payment must match the next installment amount exactly: PHP {expected_amount}."
+        )
+    return next_schedule, expected_amount
+
+def reconcile_payment_schedules(loan, paid_total):
+    """
+    Align schedule statuses with the cumulative amount paid on a loan.
+    Earliest installments are covered first.
+    """
+    paid_remaining = max(Decimal("0.00"), Decimal(str(paid_total)))
+    schedules = PaymentSchedule.objects.select_for_update().filter(
+        loan=loan,
+    ).order_by("due_date", "id")
+
+    for schedule in schedules:
+        original_amount_due = Decimal(str(schedule.amount_due))
+        if paid_remaining >= original_amount_due:
+            paid_remaining -= original_amount_due
+            schedule.status = PaymentSchedule.Status.PAID
+        else:
+            schedule.status = PaymentSchedule.Status.OVERDUE if timezone.now().date() > schedule.due_date else PaymentSchedule.Status.PENDING
+        schedule.save(update_fields=["status"])
+
+    if Decimal(str(loan.remaining_balance)) <= Decimal("0.00"):
+        schedules.exclude(status=PaymentSchedule.Status.PAID).update(status=PaymentSchedule.Status.PAID)
 
 def record_payment(loan_id, amount, user):
     from loans.models import Loan
@@ -27,7 +73,7 @@ def record_payment(loan_id, amount, user):
         User.Role.TREASURER
     ])
 
-    amount = Decimal(str(amount))
+    amount = normalize_payment_amount(amount)
 
     if amount <= 0:
         raise ValueError("Invalid payment amount.")
@@ -36,6 +82,7 @@ def record_payment(loan_id, amount, user):
 
         # Lock loan row
         loan = Loan.objects.select_for_update().get(id=loan_id)
+        next_schedule, amount = validate_exact_installment_payment(loan, amount)
 
         # Prevent overpayment (optional — you can remove if you want credit system)
         if amount > loan.remaining_balance:
@@ -71,38 +118,11 @@ def record_payment(loan_id, amount, user):
 
         loan.save()
 
-        # -----------------------------
-        # Update Payment Schedule (Locked)
-        # -----------------------------
-        schedules = PaymentSchedule.objects.select_for_update().filter(
-            loan=loan,
-            status=PaymentSchedule.Status.PENDING
-        ).order_by("due_date")
-
-        remaining = amount
-
         now_date = timezone.now().date()
-
-        for sched in schedules:
-            if remaining <= 0:
-                break
-
-            is_late = now_date > sched.due_date
-
-            if remaining >= Decimal(str(sched.amount_due)):
-                remaining -= Decimal(str(sched.amount_due))
-                sched.amount_due = Decimal("0.00")
-                sched.status = PaymentSchedule.Status.PAID
-            else:
-                sched.amount_due = Decimal(str(sched.amount_due)) - remaining
-                remaining = Decimal("0.00")
-
-            # Mark late only if not paid
-            if is_late and sched.status != PaymentSchedule.Status.PAID:
-                sched.status = PaymentSchedule.Status.OVERDUE
-                payment.is_late = True
-
-            sched.save()
+        payment.is_late = now_date > next_schedule.due_date
+        next_schedule.amount_due = Decimal("0.00")
+        next_schedule.status = PaymentSchedule.Status.PAID
+        next_schedule.save(update_fields=["amount_due", "status"])
 
         payment.save()
 
@@ -286,10 +306,70 @@ def update_overdue_schedules():
     overdue_schedules = PaymentSchedule.objects.filter(
         status=PaymentSchedule.Status.PENDING,
         due_date__lt=today
-    )
+    ).select_related("loan", "loan__application", "loan__application__member")
+    schedules_to_notify = list(overdue_schedules)
+    affected_member_ids = list(overdue_schedules.values_list(
+        "loan__application__member_id",
+        flat=True
+    ).distinct())
 
     updated_count = overdue_schedules.update(
         status=PaymentSchedule.Status.OVERDUE
     )
 
+    for member in User.objects.filter(id__in=affected_member_ids):
+        update_credit_score(member)
+
+    for schedule in schedules_to_notify:
+        create_notification(
+            schedule.loan.application.member,
+            (
+                f"Loan #{schedule.loan.id} payment due on {schedule.due_date.strftime('%Y-%m-%d')} "
+                f"is now overdue. Amount due: {schedule.amount_due}. Please settle this payment to avoid default."
+            ),
+            Notification.Type.LOAN_OVERDUE
+        )
+
     return updated_count
+
+
+def send_due_date_reminders(days_ahead=3):
+    """
+    Sends SMS/in-app reminders for pending schedules due within the next few days.
+    """
+
+    today = timezone.now().date()
+    reminder_until = today + timedelta(days=days_ahead)
+    schedules = PaymentSchedule.objects.select_related(
+        "loan",
+        "loan__application",
+        "loan__application__member",
+    ).filter(
+        status=PaymentSchedule.Status.PENDING,
+        due_date__gte=today,
+        due_date__lte=reminder_until,
+        amount_due__gt=0,
+    )
+
+    sent_count = 0
+    for schedule in schedules:
+        message = (
+            f"Reminder: Loan #{schedule.loan.id} payment of {schedule.amount_due} "
+            f"is due on {schedule.due_date.strftime('%Y-%m-%d')}."
+        )
+        already_sent = Notification.objects.filter(
+            user=schedule.loan.application.member,
+            type=Notification.Type.PAYMENT_REMINDER,
+            message=message,
+        ).exists()
+        if already_sent:
+            continue
+
+        create_notification(
+            schedule.loan.application.member,
+            message,
+            Notification.Type.PAYMENT_REMINDER
+        )
+        sent_count += 1
+
+    return sent_count
